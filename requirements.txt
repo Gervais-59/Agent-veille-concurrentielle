@@ -1,0 +1,12 @@
+supabase
+feedparser
+requests
+beautifulsoup4
+langchain
+langchain-openai
+langchain-core
+langgraph
+python-dotenv
+pytest
+pandas
+numpy
