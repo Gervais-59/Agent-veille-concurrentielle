@@ -1,0 +1,35 @@
+# Lance la veille automatiquement chaque matin, et à la demande depuis l'onglet Actions.
+name: Veille quotidienne
+
+on:
+  schedule:
+    - cron: "0 10 * * *"     # tous les jours à 10h00 UTC (11h à Paris en hiver, 12h en été)
+  workflow_dispatch:         # ajoute un bouton "Run workflow" pour lancer à la main
+
+jobs:
+  veille:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30      # sécurité : on coupe si un run reste bloqué
+
+    steps:
+      - name: Récupérer le code du dépôt
+        uses: actions/checkout@v4 # récupère le code du dépôt pour l'exécuter
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip         # garde les paquets en cache d'un run à l'autre
+
+      - name: Installer les dépendances
+        run: pip install -r requirements.txt
+
+      - name: Lancer les tests rapides
+        run: python -m pytest test.py -q
+
+      - name: Lancer la veille
+        env:                 # les clés viennent des secrets du dépôt
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+        run: python main.py
