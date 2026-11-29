@@ -78,7 +78,6 @@ Python, LangGraph, LangChain, OpenAI (gpt-4o-mini et text-embedding-3-small), Su
    ```bash
    uv sync            # ou : pip install -r requirements.txt
    ```
-3. Copier `.env.example` en `.env` et renseigner les clés : OpenAI, Supabase, et un mot de passe d'application Gmail pour le digest.
 
 ## Utilisation
 
