@@ -82,6 +82,26 @@ def test_dedup():
     assert liens == ["a", "c"]   # même titre mais autre entreprise : gardé
 
 
+# dédup sémantique (vecteurs fabriqués à la main, sans appel à l'API)
+def test_doublon_avec_un_signal_existant():
+    nouveaux = [[1.0, 0.0], [0.0, 1.0]]
+    existants = [[0.99, 0.05]]                 # presque identique au premier nouvel article
+    assert flow.indices_doublons(nouveaux, existants, seuil=0.9) == {0}
+
+
+def test_doublon_entre_nouveaux_articles():
+    nouveaux = [[1.0, 0.0], [0.98, 0.1], [0.0, 1.0]]
+    assert flow.indices_doublons(nouveaux, [], seuil=0.9) == {1}   # on garde le premier des deux
+
+
+def test_aucun_doublon():
+    assert flow.indices_doublons([[1.0, 0.0], [0.0, 1.0]], [], seuil=0.9) == set()
+
+
+def test_dedup_semantique_sans_article_n_appelle_pas_l_api():
+    assert flow.dedup_semantique({"articles_retenus": []}) == {}
+
+
 # routeur
 def test_routeur_avec_articles():
     assert flow.suite_apres_exclusion({"articles_retenus": [article()]}) == "analyser"
@@ -151,7 +171,7 @@ def test_digest_sans_identifiants_ne_plante_pas(monkeypatch):
 def test_graphe_compile():
     noeuds = set(flow.construire_graphe().get_graph().nodes)
     assert {"charger_config", "collecte", "attribution", "filtre",
-            "dedup", "exclure_deja_traites", "analyser", "digest"} <= noeuds
+            "dedup", "exclure_deja_traites", "dedup_semantique", "analyser", "digest"} <= noeuds
 
 
 # tests avec réseau (lancés seulement avec -m reseau)

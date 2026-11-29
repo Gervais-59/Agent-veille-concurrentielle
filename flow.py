@@ -13,6 +13,7 @@ from functools import lru_cache
 from typing import Annotated, Any, Dict, List, Optional, TypedDict
 
 import feedparser
+import numpy as np
 import requests
 from bs4 import BeautifulSoup
 from langchain_core.tools import tool
@@ -26,6 +27,8 @@ RECURSION_LIMIT = 10           # nombre maximal d'étapes de l'agent par article
 TENTATIVES_AGENT = 2           # nombre d'essais par article
 SCORE_MIN_DIGEST = 4           # seuls les signaux de score 4 ou 5 vont dans le digest
 MAX_POSTS_DIGEST = 5           # nombre maximal de brouillons de posts par e-mail
+MODELE_EMBEDDINGS = "text-embedding-3-small"
+SEUIL_DOUBLON = 0.75           # similarité cosinus à partir de laquelle deux titres sont des doublons
 
 TYPES_AUTORISES = [
     "lancement_produit",
@@ -165,6 +168,65 @@ def exclure_deja_traites(state: VeilleState):
         return {"erreurs": [f"Lecture des signaux existants impossible : {e}"]}
     nouveaux = [a for a in state["articles_retenus"] if a["lien"] not in liens_deja_traites]
     return {"articles_retenus": nouveaux}
+
+
+# Dédup sémantique
+@lru_cache(maxsize=1)
+def get_embeddings():
+    from langchain_openai import OpenAIEmbeddings
+    return OpenAIEmbeddings(model=MODELE_EMBEDDINGS)
+
+
+def normaliser(vecteurs) -> np.ndarray:
+    """Ramène chaque vecteur à une longueur de 1 : le produit scalaire devient la similarité cosinus."""
+    matrice = np.array(vecteurs, dtype=float)
+    if matrice.size == 0:
+        return matrice.reshape(0, 0)
+    return matrice / np.linalg.norm(matrice, axis=1, keepdims=True)
+
+
+def indices_doublons(nouveaux, existants, seuil: float = SEUIL_DOUBLON) -> set:
+    """Indices des nouveaux articles trop proches d'un article existant ou d'un nouvel article précédent.
+
+    Fonction pure, testable sans appel à l'API : elle reçoit directement les vecteurs.
+    """
+    nouveaux, existants = normaliser(nouveaux), normaliser(existants)
+    a_ecarter = set()
+    for i, vecteur in enumerate(nouveaux):
+        if len(existants) and (existants @ vecteur).max() >= seuil:
+            a_ecarter.add(i)
+            continue
+        gardes_avant = [j for j in range(i) if j not in a_ecarter]
+        if gardes_avant and (nouveaux[gardes_avant] @ vecteur).max() >= seuil:
+            a_ecarter.add(i)
+    return a_ecarter
+
+
+def titres_recents() -> List[str]:
+    """Titres des signaux enregistrés ces 7 derniers jours."""
+    depuis = (datetime.now(timezone.utc) - timedelta(days=JOURS_FRAICHEUR)).isoformat()
+    lignes = (get_client().table("signaux").select("titre")
+              .gte("date_enregistrement", depuis).execute().data)
+    return [ligne["titre"] for ligne in lignes]
+
+
+def dedup_semantique(state: VeilleState):
+    """Écarte les articles qui racontent le même événement qu'un autre, même avec un titre différent."""
+    articles = state["articles_retenus"]
+    if not articles:
+        return {}
+    try:
+        modele = get_embeddings()
+        vecteurs_nouveaux = modele.embed_documents([a["titre"] or "" for a in articles])
+        recents = titres_recents()
+        vecteurs_existants = modele.embed_documents(recents) if recents else []
+    except Exception as e:
+        # En cas de souci, on garde tous les articles : au pire, un doublon sera analysé
+        return {"erreurs": [f"Dédup sémantique ignorée : {e}"]}
+
+    a_ecarter = indices_doublons(vecteurs_nouveaux, vecteurs_existants)
+    gardes = [a for i, a in enumerate(articles) if i not in a_ecarter]
+    return {"articles_retenus": gardes}
 
 
 # Outils de l'agent
@@ -454,12 +516,12 @@ def construire_email(signaux: List[Dict[str, Any]], posts: List[str],
 
 
 def envoyer_email(sujet: str, corps: str) -> None:
-    """Envoie l'e-mail via Gmail."""
+    """Envoie l'e-mail via Gmail (mot de passe d'application obligatoire)."""
     expediteur = os.environ["GMAIL_USER"]
     message = EmailMessage()
     message["Subject"] = sujet
     message["From"] = expediteur
-    message["To"] = os.environ.get("DIGEST_TO") or expediteur   # par défaut : à soi-même donc rien à configurer
+    message["To"] = os.environ.get("DIGEST_TO") or expediteur   # par défaut : à soi-même
     message.set_content(corps)
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as serveur:
@@ -503,6 +565,7 @@ def construire_graphe():
     workflow.add_node("filtre", filtre)
     workflow.add_node("dedup", dedup)
     workflow.add_node("exclure_deja_traites", exclure_deja_traites)
+    workflow.add_node("dedup_semantique", dedup_semantique)
     workflow.add_node("analyser", analyser)
     workflow.add_node("digest", digest)
 
@@ -512,7 +575,8 @@ def construire_graphe():
     workflow.add_edge("attribution", "filtre")
     workflow.add_edge("filtre", "dedup")
     workflow.add_edge("dedup", "exclure_deja_traites")
-    workflow.add_conditional_edges("exclure_deja_traites", suite_apres_exclusion, ["analyser", "digest"])
+    workflow.add_edge("exclure_deja_traites", "dedup_semantique")
+    workflow.add_conditional_edges("dedup_semantique", suite_apres_exclusion, ["analyser", "digest"])
     workflow.add_edge("analyser", "digest")
     workflow.add_edge("digest", END)
 
