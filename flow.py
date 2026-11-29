@@ -6,7 +6,9 @@ au premier besoin. On peut donc l'importer dans les tests sans clés d'API.
 import operator
 import os
 import re
+import smtplib
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from functools import lru_cache
 from typing import Annotated, Any, Dict, List, Optional, TypedDict
 
@@ -15,17 +17,15 @@ import requests
 from bs4 import BeautifulSoup
 from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
-from langchain.agents import create_agent
-from langchain_openai import ChatOpenAI
 
-from supabase import create_client
 # Paramètres
-
 JOURS_FRAICHEUR = 7            # on ne garde que les articles de moins de 7 jours
 MAX_CARACTERES_ARTICLE = 3000  # limite du texte lu par lire_article (coût en tokens)
 MODELE_LLM = "gpt-4o-mini"
 RECURSION_LIMIT = 10           # nombre maximal d'étapes de l'agent par article
 TENTATIVES_AGENT = 2           # nombre d'essais par article
+SCORE_MIN_DIGEST = 4           # seuls les signaux de score 4 ou 5 vont dans le digest
+MAX_POSTS_DIGEST = 5           # nombre maximal de brouillons de posts par e-mail
 
 TYPES_AUTORISES = [
     "lancement_produit",
@@ -42,7 +42,6 @@ EN_TETES = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.
 
 
 # L'état partagé
-
 class VeilleState(TypedDict):
     sources: List[Dict[str, Any]]
     entreprises: List[Dict[str, Any]]
@@ -57,18 +56,15 @@ def etat_initial() -> VeilleState:
             "articles_retenus": [], "resultats": [], "erreurs": []}
 
 
-
 # Connexions (créées une seule fois, au premier appel)
-
-@lru_cache(maxsize=1) # cache pour ne pas recréer le client à chaque appel
+@lru_cache(maxsize=1)
 def get_client():
     """Client Supabase partagé par les nœuds et les outils."""
-    
+    from supabase import create_client
     return create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_API_KEY"])
 
 
 # Nœuds déterministes (le workflow d'ingestion)
-
 def charger_config(state: VeilleState):
     """Lit les sources et les entreprises actives dans Supabase."""
     try:
@@ -170,8 +166,8 @@ def exclure_deja_traites(state: VeilleState):
     nouveaux = [a for a in state["articles_retenus"] if a["lien"] not in liens_deja_traites]
     return {"articles_retenus": nouveaux}
 
-# Outils de l'agent
 
+# Outils de l'agent
 @tool
 def lire_article(lien: str) -> str:
     """Lit le texte complet d'un article à partir de son lien.
@@ -188,8 +184,8 @@ def lire_article(lien: str) -> str:
             return f"Impossible de lire l'article (code HTTP {reponse.status_code})."
         soup = BeautifulSoup(reponse.content, "html.parser")
         for balise in soup(["script", "style", "nav", "header", "footer"]):
-            balise.decompose() # retire les balises inutiles
-        texte = " ".join(soup.get_text(" ", strip=True).split()) # nettoie les espaces 
+            balise.decompose()
+        texte = " ".join(soup.get_text(" ", strip=True).split())
         if not texte:
             return "La page ne contient aucun texte lisible."
         return texte[:MAX_CARACTERES_ARTICLE]
@@ -298,9 +294,7 @@ def enregistrer_signal(
 OUTILS = [lire_article, historique_entreprise, enregistrer_signal]
 
 
-
 # L'agent analyste
-
 PROMPT_SYSTEME = """Tu es analyste en veille concurrentielle sur le secteur de l'intelligence artificielle.
 
 On te donne un article concernant une entreprise suivie. Ta mission : qualifier cet article
@@ -330,12 +324,18 @@ Règles :
 """
 
 
-@lru_cache(maxsize=1) # cache pour ne pas recréer l'agent à chaque appel
+@lru_cache(maxsize=1)
+def get_llm():
+    """Modèle de langage partagé par l'agent et le digest."""
+    from langchain_openai import ChatOpenAI
+    return ChatOpenAI(model=MODELE_LLM, temperature=0.2)
+
+
+@lru_cache(maxsize=1)
 def get_agent():
     """Crée l'agent analyste une seule fois (boucle raisonner -> agir -> observer)."""
-    
-    llm = ChatOpenAI(model=MODELE_LLM, temperature=0.2)
-    return create_agent(model=llm, tools=OUTILS, system_prompt=PROMPT_SYSTEME)
+    from langchain.agents import create_agent
+    return create_agent(model=get_llm(), tools=OUTILS, system_prompt=PROMPT_SYSTEME)
 
 
 def formater_article(article: Dict[str, Any]) -> str:
@@ -384,12 +384,113 @@ def analyser(state: VeilleState):
     return {"resultats": resultats, "erreurs": erreurs}
 
 
+# Le digest quotidien (e-mail)
+PROMPT_POST = """Tu rédiges un brouillon de post LinkedIn en français, à partir d'une actualité de l'IA.
+
+Contraintes :
+- 4 à 6 lignes, ton professionnel et naturel, à la première personne
+- une première phrase qui accroche, puis les faits, puis une courte réflexion personnelle
+- uniquement les faits fournis ci-dessous, reformulés avec tes mots : ne recopie pas l'article
+- termine par le lien de l'article, puis au plus 3 hashtags
+
+Actualité :
+Entreprise : {entreprise}
+Titre : {titre}
+Résumé : {resume}
+Lien : {lien}
+"""
+
+
+def selectionner_signaux_du_jour() -> List[Dict[str, Any]]:
+    """Lit les signaux importants enregistrés depuis 24 heures, du plus au moins important."""
+    depuis = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    return (
+        get_client().table("signaux")
+        .select("titre, entreprise, type_evenement, score_importance, resume, lien")
+        .gte("date_enregistrement", depuis)            # SQL : WHERE date_enregistrement >= depuis
+        .gte("score_importance", SCORE_MIN_DIGEST)
+        .order("score_importance", desc=True)
+        .limit(MAX_POSTS_DIGEST)
+        .execute()
+        .data
+    )
+
+
+def rediger_post(signal: Dict[str, Any]) -> str:
+    """Demande au LLM un brouillon de post LinkedIn pour un signal."""
+    return get_llm().invoke(PROMPT_POST.format(**signal)).content
+
+
+def construire_email(signaux: List[Dict[str, Any]], posts: List[str],
+                     bilan: Dict[str, int], erreurs: List[str]) -> tuple:
+    """Assemble le sujet et le corps de l'e-mail (fonction pure, testable sans réseau)."""
+    date = datetime.now(timezone.utc).strftime("%d/%m/%Y")
+    if signaux:
+        sujet = f"Veille IA du {date} : {len(signaux)} actualité(s) importante(s)"
+    else:
+        sujet = f"Veille IA du {date} : rien de majeur aujourd'hui"
+
+    lignes = ["Bonjour,", ""]
+    for numero, (signal, post) in enumerate(zip(signaux, posts), start=1):
+        lignes += [
+            f"{numero}. {signal['entreprise']} : {signal['titre']} (score {signal['score_importance']}/5)",
+            signal["lien"],
+            "",
+            "Proposition de post :",
+            post,
+            "",
+            "",
+        ]
+    if not signaux:
+        lignes += ["Aucune actualité de score 4 ou 5 dans les dernières 24 heures.", ""]
+
+    lignes += ["Bilan du run :",
+               f"Articles collectés : {bilan['collectes']}",
+               f"Nouveaux articles analysés : {bilan['analyses']}"]
+    if erreurs:
+        lignes.append(f"Erreurs ({len(erreurs)}) :")
+        lignes += [f"  - {e}" for e in erreurs]
+    return sujet, "\n".join(lignes)
+
+
+def envoyer_email(sujet: str, corps: str) -> None:
+    """Envoie l'e-mail via Gmail."""
+    expediteur = os.environ["GMAIL_USER"]
+    message = EmailMessage()
+    message["Subject"] = sujet
+    message["From"] = expediteur
+    message["To"] = os.environ.get("DIGEST_TO") or expediteur   # par défaut : à soi-même donc rien à configurer
+    message.set_content(corps)
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as serveur:
+        serveur.login(expediteur, os.environ["GMAIL_APP_PASSWORD"])
+        serveur.send_message(message)
+
+
+def digest(state: VeilleState):
+    """Envoie chaque matin un e-mail avec les actualités importantes et des brouillons de posts."""
+    if not os.environ.get("GMAIL_USER") or not os.environ.get("GMAIL_APP_PASSWORD"):
+        return {"erreurs": ["Digest non envoyé : GMAIL_USER ou GMAIL_APP_PASSWORD manquant."]}
+    try:
+        signaux = selectionner_signaux_du_jour()
+        posts = []
+        for signal in signaux:
+            try:
+                posts.append(rediger_post(signal))
+            except Exception as e:
+                posts.append(f"(brouillon indisponible : {e})")
+        bilan = {"collectes": len(state["articles"]), "analyses": len(state["resultats"])}
+        sujet, corps = construire_email(signaux, posts, bilan, state["erreurs"])
+        envoyer_email(sujet, corps)
+        return {}
+    except Exception as e:
+        return {"erreurs": [f"Échec de l'envoi du digest : {e}"]}
+
 
 # Le graphe
-
 def suite_apres_exclusion(state: VeilleState):
-    """Routeur : analyse s'il reste des articles nouveaux, sinon fin."""
-    return "analyser" if state["articles_retenus"] else END
+    """Routeur : analyse s'il reste des articles nouveaux, sinon passe directement au digest."""
+    return "analyser" if state["articles_retenus"] else "digest"
 
 
 def construire_graphe():
@@ -403,6 +504,7 @@ def construire_graphe():
     workflow.add_node("dedup", dedup)
     workflow.add_node("exclure_deja_traites", exclure_deja_traites)
     workflow.add_node("analyser", analyser)
+    workflow.add_node("digest", digest)
 
     workflow.add_edge(START, "charger_config")
     workflow.add_edge("charger_config", "collecte")
@@ -410,7 +512,8 @@ def construire_graphe():
     workflow.add_edge("attribution", "filtre")
     workflow.add_edge("filtre", "dedup")
     workflow.add_edge("dedup", "exclure_deja_traites")
-    workflow.add_conditional_edges("exclure_deja_traites", suite_apres_exclusion, ["analyser", END])
-    workflow.add_edge("analyser", END)
+    workflow.add_conditional_edges("exclure_deja_traites", suite_apres_exclusion, ["analyser", "digest"])
+    workflow.add_edge("analyser", "digest")
+    workflow.add_edge("digest", END)
 
     return workflow.compile()

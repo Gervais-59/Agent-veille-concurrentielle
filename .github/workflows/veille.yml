@@ -3,7 +3,7 @@ name: Veille quotidienne
 
 on:
   schedule:
-    - cron: "0 10 * * *"     # tous les jours à 10h00 UTC (11h à Paris en hiver, 12h en été)
+    - cron: "0 6 * * *"     # tous les jours à 6h00 UTC (7h à Paris en hiver, 8h en été)
   workflow_dispatch:         # ajoute un bouton "Run workflow" pour lancer à la main
 
 jobs:
@@ -13,7 +13,7 @@ jobs:
 
     steps:
       - name: Récupérer le code du dépôt
-        uses: actions/checkout@v4 # récupère le code du dépôt pour l'exécuter
+        uses: actions/checkout@v4
 
       - name: Installer Python
         uses: actions/setup-python@v5
@@ -28,8 +28,11 @@ jobs:
         run: python -m pytest test.py -q
 
       - name: Lancer la veille
-        env:                 # les clés viennent des secrets du dépôt
+        env:                 # les clés viennent des secrets du dépôt, jamais du code
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          DIGEST_TO: ${{ secrets.DIGEST_TO }}
         run: python main.py

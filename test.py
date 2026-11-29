@@ -27,7 +27,7 @@ ENTREPRISES = [
 ]
 
 
-# attribution 
+# attribution
 def test_attribution_par_nom():
     etat = {"articles": [article(titre="OpenAI lève 10 milliards")], "entreprises": ENTREPRISES}
     assert flow.attribution(etat)["articles"][0]["entreprise"] == "OpenAI"
@@ -50,7 +50,7 @@ def test_attribution_ne_modifie_pas_l_original():
     assert original["entreprise"] is None
 
 
-# filtre 
+# filtre
 def test_filtre():
     maintenant = datetime.now(timezone.utc)
     etat = {"articles": [
@@ -63,7 +63,7 @@ def test_filtre():
     assert liens == ["recent", "sans_date"]
 
 
-# dédup 
+# dédup
 def test_signature_ignore_journal_et_ponctuation():
     assert flow.signature("OpenAI lance GPT-5") == flow.signature("OpenAI lance GPT-5 ! - Le Monde")
 
@@ -82,16 +82,16 @@ def test_dedup():
     assert liens == ["a", "c"]   # même titre mais autre entreprise : gardé
 
 
-#  routeur 
+# routeur
 def test_routeur_avec_articles():
     assert flow.suite_apres_exclusion({"articles_retenus": [article()]}) == "analyser"
 
 
-def test_routeur_sans_article():
-    assert flow.suite_apres_exclusion({"articles_retenus": []}) == END
+def test_routeur_sans_article_va_au_digest():
+    assert flow.suite_apres_exclusion({"articles_retenus": []}) == "digest"
 
 
-# validation et formatage 
+# validation et formatage
 def test_validation_signal_valide():
     assert flow.valider_signal("partenariat", 3) is None
 
@@ -123,14 +123,38 @@ def test_signal_enregistre():
     assert not flow.signal_enregistre([FauxMessage("enregistrer_signal", "Score invalide : 7")])
 
 
-# graphe 
+# digest
+BILAN = {"collectes": 120, "analyses": 3}
+
+
+def test_email_avec_signaux():
+    signal = {"titre": "OpenAI lance GPT-6", "entreprise": "OpenAI", "type_evenement": "lancement_produit",
+              "score_importance": 5, "resume": "x", "lien": "https://exemple.com/gpt6"}
+    sujet, corps = flow.construire_email([signal], ["Mon brouillon"], BILAN, [])
+    assert "1 actualité" in sujet
+    assert "https://exemple.com/gpt6" in corps and "Mon brouillon" in corps
+
+
+def test_email_sans_signal_et_avec_erreurs():
+    sujet, corps = flow.construire_email([], [], BILAN, ["Flux vide : X"])
+    assert "rien de majeur" in sujet
+    assert "Flux vide : X" in corps
+
+
+def test_digest_sans_identifiants_ne_plante_pas(monkeypatch):
+    monkeypatch.delenv("GMAIL_USER", raising=False)
+    resultat = flow.digest(flow.etat_initial())
+    assert resultat["erreurs"][0].startswith("Digest non envoyé")
+
+
+# graphe
 def test_graphe_compile():
     noeuds = set(flow.construire_graphe().get_graph().nodes)
     assert {"charger_config", "collecte", "attribution", "filtre",
-            "dedup", "exclure_deja_traites", "analyser"} <= noeuds
+            "dedup", "exclure_deja_traites", "analyser", "digest"} <= noeuds
 
 
-# tests avec réseau (lancés seulement avec -m reseau) 
+# tests avec réseau (lancés seulement avec -m reseau)
 @pytest.mark.reseau
 def test_lire_article_adresse_inexistante():
     message = flow.lire_article.invoke({"lien": "https://site-qui-n-existe-pas-12345.com"})
