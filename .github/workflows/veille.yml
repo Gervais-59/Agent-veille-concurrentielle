@@ -3,7 +3,7 @@ name: Veille quotidienne
 
 on:
   schedule:
-    - cron: "0 9 * * *"     # tous les jours à 09h00 UTC (10h à Paris en hiver, 11h en été)
+    - cron: "17 8  * * *"     # tous les jours à 08h17 UTC (09h17 à Paris en hiver, 10h17 en été)
   workflow_dispatch:         # ajoute un bouton "Run workflow" pour lancer à la main
 
 jobs:
