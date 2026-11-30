@@ -162,9 +162,23 @@ def test_email_sans_signal_et_avec_erreurs():
 
 
 def test_digest_sans_identifiants_ne_plante_pas(monkeypatch):
+    # On remplace les accès à la base pour rester hors ligne
+    monkeypatch.setattr(flow, "selectionner_signaux_du_jour", lambda: [])
+    monkeypatch.setattr(flow, "enregistrer_brouillons", lambda lignes: None)
     monkeypatch.delenv("GMAIL_USER", raising=False)
     resultat = flow.digest(flow.etat_initial())
     assert resultat["erreurs"][0].startswith("Digest non envoyé")
+
+
+def test_lignes_brouillons_ignore_les_echecs():
+    signaux = [
+        {"titre": "A", "entreprise": "OpenAI", "lien": "https://exemple.com/a"},
+        {"titre": "B", "entreprise": "Mistral AI", "lien": "https://exemple.com/b"},
+    ]
+    posts = ["Brouillon A", "(brouillon indisponible : timeout)"]
+    lignes = flow.lignes_brouillons(signaux, posts)
+    assert lignes == [{"lien_signal": "https://exemple.com/a", "entreprise": "OpenAI",
+                       "titre": "A", "texte": "Brouillon A"}]
 
 
 # graphe

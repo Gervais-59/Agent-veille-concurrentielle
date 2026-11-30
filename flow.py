@@ -28,7 +28,7 @@ TENTATIVES_AGENT = 2           # nombre d'essais par article
 SCORE_MIN_DIGEST = 4           # seuls les signaux de score 4 ou 5 vont dans le digest
 MAX_POSTS_DIGEST = 5           # nombre maximal de brouillons de posts par e-mail
 MODELE_EMBEDDINGS = "text-embedding-3-small"
-SEUIL_DOUBLON = 0.75           # similarité cosinus à partir de laquelle deux titres sont des doublons
+SEUIL_DOUBLON = 0.85           # similarité cosinus à partir de laquelle deux titres sont des doublons
 
 TYPES_AUTORISES = [
     "lancement_produit",
@@ -529,24 +529,59 @@ def envoyer_email(sujet: str, corps: str) -> None:
         serveur.send_message(message)
 
 
+def lignes_brouillons(signaux: List[Dict[str, Any]], posts: List[str]) -> List[Dict[str, Any]]:
+    """Prépare les lignes à insérer dans la table posts (fonction pure, testable sans réseau).
+    Les brouillons qui ont échoué ne sont pas gardés."""
+    return [
+        {
+            "lien_signal": signal["lien"],
+            "entreprise": signal["entreprise"],
+            "titre": signal["titre"],
+            "texte": post,
+        }
+        for signal, post in zip(signaux, posts)
+        if not post.startswith("(brouillon indisponible")
+    ]
+
+
+def enregistrer_brouillons(lignes: List[Dict[str, Any]]) -> None:
+    """Range les brouillons dans Supabase pour pouvoir les publier ensuite avec publier.py."""
+    if lignes:
+        get_client().table("posts").insert(lignes).execute()
+
+
 def digest(state: VeilleState):
-    """Envoie chaque matin un e-mail avec les actualités importantes et des brouillons de posts."""
-    if not os.environ.get("GMAIL_USER") or not os.environ.get("GMAIL_APP_PASSWORD"):
-        return {"erreurs": ["Digest non envoyé : GMAIL_USER ou GMAIL_APP_PASSWORD manquant."]}
+    """Envoie chaque matin un e-mail avec les actualités importantes et des brouillons de posts,
+    et garde ces brouillons en base pour la publication."""
+    erreurs = []
     try:
         signaux = selectionner_signaux_du_jour()
-        posts = []
-        for signal in signaux:
-            try:
-                posts.append(rediger_post(signal))
-            except Exception as e:
-                posts.append(f"(brouillon indisponible : {e})")
-        bilan = {"collectes": len(state["articles"]), "analyses": len(state["resultats"])}
-        sujet, corps = construire_email(signaux, posts, bilan, state["erreurs"])
-        envoyer_email(sujet, corps)
-        return {}
     except Exception as e:
-        return {"erreurs": [f"Échec de l'envoi du digest : {e}"]}
+        return {"erreurs": [f"Impossible de lire les signaux du jour : {e}"]}
+
+    posts = []
+    for signal in signaux:
+        try:
+            posts.append(rediger_post(signal))
+        except Exception as e:
+            posts.append(f"(brouillon indisponible : {e})")
+
+    # Un souci d'enregistrement ne doit pas empêcher l'e-mail de partir
+    try:
+        enregistrer_brouillons(lignes_brouillons(signaux, posts))
+    except Exception as e:
+        erreurs.append(f"Brouillons non enregistrés : {e}")
+
+    if not os.environ.get("GMAIL_USER") or not os.environ.get("GMAIL_APP_PASSWORD"):
+        erreurs.append("Digest non envoyé : GMAIL_USER ou GMAIL_APP_PASSWORD manquant.")
+        return {"erreurs": erreurs}
+    try:
+        bilan = {"collectes": len(state["articles"]), "analyses": len(state["resultats"])}
+        sujet, corps = construire_email(signaux, posts, bilan, state["erreurs"] + erreurs)
+        envoyer_email(sujet, corps)
+    except Exception as e:
+        erreurs.append(f"Échec de l'envoi du digest : {e}")
+    return {"erreurs": erreurs}
 
 
 # Le graphe
